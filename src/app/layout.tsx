@@ -1,8 +1,8 @@
 import type { Metadata } from 'next'
 
 export const metadata: Metadata = {
-  title: 'Sitecore Marketplace Extensions',
-  description: 'Sitecore Marketplace extension starter application',
+  title: 'Before You Edit',
+  description: 'Read the notes before you change the page.',
 }
 
 export default function RootLayout({
