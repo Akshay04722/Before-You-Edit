@@ -19,6 +19,7 @@ import {
   CheckIcon,
   NoteEmptyIcon,
   PlusIcon,
+  SearchIcon,
 } from "@/src/features/handover-notes/icons";
 import {
   getDisplayComponentName,
@@ -33,20 +34,24 @@ import {
 import {
   filterNotesByLanguage,
   filterVisibleNotes,
+  getQuickExpiryDate,
   isNoteExpired,
   matchesComponentInstanceId,
+  matchesSearchQuery,
   sortHandoverNotes,
 } from "@/src/features/handover-notes/notesUtils";
 import {
   STORAGE_ROOT_PATH,
   type AudienceOption,
   type HandoverNote,
+  type NoteHistoryAction,
+  type NoteHistoryEntry,
   type NoteType,
   type PageComponentOption,
 } from "@/src/features/handover-notes/types";
 import styles from "./page.module.css";
 
-type PanelView = "main" | "component";
+type PanelView = "main" | "map" | "component";
 
 type NotesViewState =
   | { status: "idle" }
@@ -126,6 +131,8 @@ function PagesContextPanel() {
   const [selectedTypeFilter, setSelectedTypeFilter] = useState<NoteType | null>(
     null,
   );
+  const [searchQuery, setSearchQuery] = useState("");
+  const [onlyAssignedToMe, setOnlyAssignedToMe] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
   const successTimerRef = useRef<number | null>(null);
 
@@ -264,6 +271,8 @@ function PagesContextPanel() {
     setEditingNoteId(null);
     setSelectedTypeFilter(null);
     setSelectedAudienceFilter(null);
+    setSearchQuery("");
+    setOnlyAssignedToMe(false);
 
     const target = { itemId: pageId, language, version };
 
@@ -413,14 +422,32 @@ function PagesContextPanel() {
     ],
   );
 
+  const appendHistory = useCallback(
+    (
+      existing: ReadonlyArray<NoteHistoryEntry> | undefined,
+      action: NoteHistoryAction,
+      detail?: string,
+    ): NoteHistoryEntry[] => [
+      ...(existing ?? []),
+      {
+        action,
+        author: resolveAuthorName(currentUser),
+        at: new Date().toISOString(),
+        ...(detail ? { detail } : {}),
+      },
+    ],
+    [currentUser],
+  );
+
   const handleAddNote = useCallback(
     async (values: NoteFormValues) => {
       const now = new Date().toISOString();
+      const authorName = resolveAuthorName(currentUser);
       const newNote: HandoverNote = {
         id: createNoteId(),
         type: values.type,
         text: values.text,
-        author: resolveAuthorName(currentUser),
+        author: authorName,
         createdAt: now,
         updatedAt: now,
         ...(values.expiresOn ? { expiresOn: values.expiresOn } : {}),
@@ -431,6 +458,8 @@ function PagesContextPanel() {
           ? { personalizationVariantId: values.personalizationVariantId }
           : {}),
         ...(values.language ? { language: values.language } : {}),
+        ...(values.owner ? { owner: values.owner } : {}),
+        history: [{ action: "created", author: authorName, at: now }],
         status: "open",
       };
 
@@ -469,6 +498,10 @@ function PagesContextPanel() {
                 ? { personalizationVariantId: values.personalizationVariantId }
                 : {}),
               ...(values.language ? { language: values.language } : {}),
+              ...(values.owner ? { owner: values.owner } : {}),
+              ...(note.pinned === true ? { pinned: true } : {}),
+              ...(note.replies ? { replies: note.replies } : {}),
+              history: appendHistory(note.history, "edited"),
             };
             return updated;
           }),
@@ -476,7 +509,7 @@ function PagesContextPanel() {
         () => setEditingNoteId(null),
       );
     },
-    [applyUpdate],
+    [appendHistory, applyUpdate],
   );
 
   const handleToggleResolved = useCallback(
@@ -488,13 +521,105 @@ function PagesContextPanel() {
         (latestNotes) =>
           latestNotes.map((note) =>
             note.id === targetNote.id
-              ? { ...note, status: nextStatus, updatedAt: now }
+              ? {
+                  ...note,
+                  status: nextStatus,
+                  updatedAt: now,
+                  history: appendHistory(
+                    note.history,
+                    nextStatus === "resolved" ? "resolved" : "reopened",
+                  ),
+                }
               : note,
           ),
         nextStatus === "resolved" ? "Note resolved." : "Note reopened.",
       );
     },
-    [applyUpdate],
+    [appendHistory, applyUpdate],
+  );
+
+  const handleTogglePin = useCallback(
+    async (targetNote: HandoverNote) => {
+      const nextPinned = targetNote.pinned !== true;
+      const now = new Date().toISOString();
+
+      await applyUpdate(
+        (latestNotes) =>
+          latestNotes.map((note) => {
+            if (note.id !== targetNote.id) {
+              return note;
+            }
+            const { pinned: _removed, ...rest } = note;
+            return {
+              ...rest,
+              ...(nextPinned ? { pinned: true } : {}),
+              updatedAt: now,
+              history: appendHistory(
+                note.history,
+                nextPinned ? "pinned" : "unpinned",
+              ),
+            };
+          }),
+        nextPinned ? "Note pinned." : "Note unpinned.",
+      );
+    },
+    [appendHistory, applyUpdate],
+  );
+
+  const handleSnooze = useCallback(
+    async (targetNote: HandoverNote, days: number) => {
+      const nextDate = getQuickExpiryDate(days);
+      const now = new Date().toISOString();
+
+      await applyUpdate(
+        (latestNotes) =>
+          latestNotes.map((note) =>
+            note.id === targetNote.id
+              ? {
+                  ...note,
+                  expiresOn: nextDate,
+                  updatedAt: now,
+                  history: appendHistory(
+                    note.history,
+                    "snoozed",
+                    `until ${nextDate}`,
+                  ),
+                }
+              : note,
+          ),
+        `Reminder set for ${nextDate}.`,
+      );
+    },
+    [appendHistory, applyUpdate],
+  );
+
+  const handleAddReply = useCallback(
+    async (targetNote: HandoverNote, replyText: string) => {
+      const now = new Date().toISOString();
+      const authorName = resolveAuthorName(currentUser);
+      const reply = {
+        id: createNoteId(),
+        text: replyText,
+        author: authorName,
+        createdAt: now,
+      };
+
+      await applyUpdate(
+        (latestNotes) =>
+          latestNotes.map((note) =>
+            note.id === targetNote.id
+              ? {
+                  ...note,
+                  updatedAt: now,
+                  replies: [...(note.replies ?? []), reply],
+                  history: appendHistory(note.history, "replied"),
+                }
+              : note,
+          ),
+        "Reply added.",
+      );
+    },
+    [appendHistory, applyUpdate, currentUser],
   );
 
   const nonSplitterComponents = useMemo(
@@ -562,6 +687,33 @@ function PagesContextPanel() {
           note.personalizationVariantId === selectedAudienceFilter,
       );
     }
+    if (onlyAssignedToMe && currentUser) {
+      const nameLower = currentUser.name?.trim().toLowerCase() || "";
+      const emailLower = currentUser.email?.trim().toLowerCase() || "";
+      list = list.filter((note) => {
+        const ownerLower = note.owner?.trim().toLowerCase() || "";
+        if (!ownerLower) {
+          return false;
+        }
+        return (
+          (nameLower.length > 0 && ownerLower.includes(nameLower)) ||
+          (emailLower.length > 0 && ownerLower.includes(emailLower))
+        );
+      });
+    }
+    if (searchQuery.trim().length > 0) {
+      list = list.filter((note) => {
+        const component = note.componentInstanceId
+          ? components.find((c) =>
+              matchesComponentInstanceId(
+                c.normalizedId,
+                note.componentInstanceId,
+              ),
+            )
+          : undefined;
+        return matchesSearchQuery(note, searchQuery, component?.componentName);
+      });
+    }
     return list;
   }, [
     scopedNotes,
@@ -569,6 +721,10 @@ function PagesContextPanel() {
     view,
     selectedTypeFilter,
     selectedAudienceFilter,
+    onlyAssignedToMe,
+    currentUser,
+    searchQuery,
+    components,
   ]);
 
   const editingNote = useMemo(
@@ -649,12 +805,52 @@ function PagesContextPanel() {
         </div>
       ) : (
         <>
+          {view !== "component" && canModifyNotes ? (
+            <nav className={styles.tabsBar} aria-label="Panel views" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={view === "main"}
+                className={`${styles.tabPill} ${view === "main" ? styles.tabPillActive : ""}`}
+                onClick={() => {
+                  setIsAddingNote(false);
+                  setEditingNoteId(null);
+                  setSelectedComponentId(null);
+                  setView("main");
+                }}
+              >
+                <span>Notes</span>
+                <span className={styles.tabCount}>{openNotes.length}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={view === "map"}
+                className={`${styles.tabPill} ${view === "map" ? styles.tabPillActive : ""}`}
+                onClick={() => {
+                  setIsAddingNote(false);
+                  setEditingNoteId(null);
+                  setView("map");
+                }}
+              >
+                <span>Page map</span>
+                <span className={styles.tabCount}>
+                  {nonSplitterComponents.length}
+                </span>
+              </button>
+            </nav>
+          ) : null}
+
           {view === "component" ? (
             <div className={styles.backBar}>
               <button
                 type="button"
                 className={styles.backButton}
-                onClick={handleBackToMain}
+                onClick={() => {
+                  setIsAddingNote(false);
+                  setEditingNoteId(null);
+                  setView("map");
+                }}
               >
                 ← Page map
               </button>
@@ -723,6 +919,7 @@ function PagesContextPanel() {
                   personalizationVariantId:
                     editingNote.personalizationVariantId,
                   language: editingNote.language,
+                  owner: editingNote.owner,
                 }}
                 submitLabel="Save"
                 isSubmitting={isSaving}
@@ -765,47 +962,43 @@ function PagesContextPanel() {
                 }}
               />
             )
+          ) : view === "map" ? (
+            nonSplitterComponents.length > 0 ? (
+              <MiniPageMap
+                components={components}
+                openNotes={openNotes}
+                onSelectComponent={handleOpenComponent}
+              />
+            ) : (
+              <div className={styles.emptyState}>
+                <p className={styles.emptyTitle}>No components on this page</p>
+                <p className={styles.emptyText}>
+                  Components placed on this page will appear here.
+                </p>
+              </div>
+            )
           ) : (
             <>
-              {view === "main" &&
-              canModifyNotes &&
-              nonSplitterComponents.length > 0 ? (
-                <MiniPageMap
-                  components={components}
-                  openNotes={openNotes}
-                  onSelectComponent={handleOpenComponent}
-                />
-              ) : null}
-
               <section
                 className={styles.notesSection}
                 aria-label={
                   view === "component" ? "Component notes" : "All notes"
                 }
               >
-                {view === "main" ? (
+                {scopedResolvedCount > 0 ? (
                   <div className={styles.sectionHeaderRow}>
-                    <h2 className={styles.sectionHeading}>All notes</h2>
-                    {scopedResolvedCount > 0 ? (
-                      <label className={styles.toggleLabel}>
-                        <input
-                          type="checkbox"
-                          checked={showResolved}
-                          onChange={(e) => setShowResolved(e.target.checked)}
-                        />
-                        Resolved ({scopedResolvedCount})
-                      </label>
-                    ) : null}
-                  </div>
-                ) : scopedResolvedCount > 0 ? (
-                  <div className={styles.toolbarRow}>
+                    <span className={styles.sectionCaption}>
+                      {view === "component"
+                        ? `${scopedNotes.length} total`
+                        : `${openNotes.length} open`}
+                    </span>
                     <label className={styles.toggleLabel}>
                       <input
                         type="checkbox"
                         checked={showResolved}
                         onChange={(e) => setShowResolved(e.target.checked)}
                       />
-                      Resolved ({scopedResolvedCount})
+                      Show resolved ({scopedResolvedCount})
                     </label>
                   </div>
                 ) : null}
@@ -886,8 +1079,24 @@ function PagesContextPanel() {
                   </div>
                 ) : (
                   <>
+                    {sortedNotes.length > 0 ? (
+                      <div className={styles.searchBar}>
+                        <SearchIcon className={styles.searchIcon} />
+                        <input
+                          type="search"
+                          className={styles.searchInput}
+                          placeholder="Search notes, @mentions, authors..."
+                          value={searchQuery}
+                          onChange={(e) => setSearchQuery(e.target.value)}
+                          aria-label="Search handover notes"
+                        />
+                      </div>
+                    ) : null}
+
                     {(view === "main" && sortedNotes.length > 3) ||
-                    audiences.length > 0 ? (
+                    audiences.length > 0 ||
+                    (currentUser &&
+                      sortedNotes.some((n) => Boolean(n.owner))) ? (
                       <div className={styles.toolbarRow}>
                         {audiences.length > 0 ? (
                           <select
@@ -928,6 +1137,17 @@ function PagesContextPanel() {
                             <option value="Warning">Warning</option>
                             <option value="Info">Info</option>
                           </select>
+                        ) : null}
+                        {currentUser &&
+                        sortedNotes.some((n) => Boolean(n.owner)) ? (
+                          <button
+                            type="button"
+                            className={`${styles.presetChip} ${onlyAssignedToMe ? styles.presetChipActive : ""}`}
+                            onClick={() => setOnlyAssignedToMe((prev) => !prev)}
+                            aria-pressed={onlyAssignedToMe}
+                          >
+                            Assigned to me
+                          </button>
                         ) : null}
                       </div>
                     ) : null}
@@ -976,6 +1196,9 @@ function PagesContextPanel() {
                               setEditingNoteId(target.id);
                             }}
                             onToggleResolved={handleToggleResolved}
+                            onTogglePin={handleTogglePin}
+                            onSnooze={handleSnooze}
+                            onAddReply={handleAddReply}
                             onOpenComponent={
                               view === "main" ? handleOpenComponent : undefined
                             }

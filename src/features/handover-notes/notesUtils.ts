@@ -1,10 +1,16 @@
+import { extractPlainText, hasEmbeddedImage } from "./sanitizeHtml";
 import {
   MAX_NOTE_TEXT_LENGTH,
+  MAX_REPLY_TEXT_LENGTH,
   type BlueprintNode,
   type BlueprintSection,
   type BlueprintSlot,
   type HandoverNote,
+  type NoteHistoryAction,
+  type NoteHistoryEntry,
+  type NoteReply,
   type NoteStatus,
+  type NoteTemplatePreset,
   type NoteType,
   type PageComponentOption,
   type ParseNotesResult,
@@ -13,6 +19,93 @@ import {
 
 const NOTE_TYPES: ReadonlyArray<NoteType> = ["Info", "Warning", "Don't change"];
 const NOTE_STATUSES: ReadonlyArray<NoteStatus> = ["open", "resolved"];
+const NOTE_HISTORY_ACTIONS: ReadonlyArray<NoteHistoryAction> = [
+  "created",
+  "edited",
+  "resolved",
+  "reopened",
+  "pinned",
+  "unpinned",
+  "replied",
+  "snoozed",
+];
+
+export const NOTE_TEMPLATE_PRESETS: ReadonlyArray<NoteTemplatePreset> = [
+  {
+    id: "seo-locked",
+    label: "SEO locked",
+    type: "Don't change",
+    text: "SEO approved — do not change the heading or meta copy.",
+  },
+  {
+    id: "legal-review",
+    label: "Legal review",
+    type: "Warning",
+    text: "Legal review is pending. Confirm before publishing changes.",
+  },
+  {
+    id: "campaign-ends",
+    label: "Campaign ending",
+    type: "Warning",
+    text: "Campaign ends soon — remember to revert this section after expiry.",
+  },
+  {
+    id: "a11y-note",
+    label: "Accessibility",
+    type: "Info",
+    text: "Accessibility checked. Keep heading hierarchy and alt text intact.",
+  },
+];
+
+export function isSafeHttpUrl(url: string | undefined): boolean {
+  if (!url) {
+    return false;
+  }
+  try {
+    const parsed = new URL(url.trim());
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+export function getQuickExpiryDate(
+  daysFromNow: number,
+  referenceDate: Date = new Date(),
+): string {
+  const target = new Date(
+    referenceDate.getFullYear(),
+    referenceDate.getMonth(),
+    referenceDate.getDate() + daysFromNow,
+  );
+  const year = target.getFullYear();
+  const month = String(target.getMonth() + 1).padStart(2, "0");
+  const day = String(target.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+export function matchesSearchQuery(
+  note: HandoverNote,
+  query: string,
+  componentName?: string,
+): boolean {
+  const trimmed = query.trim().toLowerCase();
+  if (!trimmed) {
+    return true;
+  }
+  const haystack = [
+    extractPlainText(note.text),
+    note.author,
+    note.owner ?? "",
+    note.type,
+    componentName ?? "",
+    ...(note.replies ?? []).map((reply) => `${reply.text} ${reply.author}`),
+  ]
+    .join(" ")
+    .toLowerCase();
+
+  return haystack.includes(trimmed);
+}
 const HEADING_FIELD_NAMES: ReadonlyArray<string> = [
   "heading",
   "title",
@@ -489,6 +582,39 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isValidReply(value: unknown): value is NoteReply {
+  if (!isRecord(value)) {
+    return false;
+  }
+  return (
+    typeof value.id === "string" &&
+    value.id.trim().length > 0 &&
+    typeof value.text === "string" &&
+    value.text.trim().length > 0 &&
+    value.text.length <= MAX_REPLY_TEXT_LENGTH &&
+    typeof value.author === "string" &&
+    typeof value.createdAt === "string"
+  );
+}
+
+function isValidHistoryEntry(value: unknown): value is NoteHistoryEntry {
+  if (!isRecord(value)) {
+    return false;
+  }
+  if (
+    typeof value.action !== "string" ||
+    !NOTE_HISTORY_ACTIONS.includes(value.action as NoteHistoryAction) ||
+    typeof value.author !== "string" ||
+    typeof value.at !== "string"
+  ) {
+    return false;
+  }
+  if (value.detail !== undefined && typeof value.detail !== "string") {
+    return false;
+  }
+  return true;
+}
+
 function isValidNote(value: unknown): value is HandoverNote {
   if (!isRecord(value)) {
     return false;
@@ -506,15 +632,25 @@ function isValidNote(value: unknown): value is HandoverNote {
     componentInstanceId,
     personalizationVariantId,
     language,
+    owner,
+    pinned,
+    imageUrl,
+    replies,
+    history,
   } = value;
+
+  const plainText = typeof text === "string" ? extractPlainText(text) : "";
+  const hasContent =
+    typeof text === "string" &&
+    (plainText.length > 0 || hasEmbeddedImage(text));
 
   if (
     typeof id !== "string" ||
     id.trim().length === 0 ||
     !isNoteType(type) ||
     typeof text !== "string" ||
-    text.trim().length === 0 ||
-    text.length > MAX_NOTE_TEXT_LENGTH ||
+    !hasContent ||
+    plainText.length > MAX_NOTE_TEXT_LENGTH ||
     typeof author !== "string" ||
     typeof createdAt !== "string" ||
     typeof updatedAt !== "string" ||
@@ -543,6 +679,30 @@ function isValidNote(value: unknown): value is HandoverNote {
 
   if (language !== undefined && typeof language !== "string") {
     return false;
+  }
+
+  if (owner !== undefined && typeof owner !== "string") {
+    return false;
+  }
+
+  if (pinned !== undefined && typeof pinned !== "boolean") {
+    return false;
+  }
+
+  if (imageUrl !== undefined && typeof imageUrl !== "string") {
+    return false;
+  }
+
+  if (replies !== undefined) {
+    if (!Array.isArray(replies) || !replies.every(isValidReply)) {
+      return false;
+    }
+  }
+
+  if (history !== undefined) {
+    if (!Array.isArray(history) || !history.every(isValidHistoryEntry)) {
+      return false;
+    }
   }
 
   return true;
@@ -596,6 +756,14 @@ export function parseHandoverNotes(
       entry.language && entry.language.trim().length > 0
         ? entry.language.trim()
         : undefined;
+    const normalizedOwner =
+      entry.owner && entry.owner.trim().length > 0
+        ? entry.owner.trim()
+        : undefined;
+    const normalizedImageUrl =
+      entry.imageUrl && isSafeHttpUrl(entry.imageUrl)
+        ? entry.imageUrl.trim()
+        : undefined;
 
     notes.push({
       id: entry.id,
@@ -613,6 +781,17 @@ export function parseHandoverNotes(
         : {}),
       ...(normalizedLanguage !== undefined
         ? { language: normalizedLanguage }
+        : {}),
+      ...(normalizedOwner !== undefined ? { owner: normalizedOwner } : {}),
+      ...(entry.pinned === true ? { pinned: true } : {}),
+      ...(normalizedImageUrl !== undefined
+        ? { imageUrl: normalizedImageUrl }
+        : {}),
+      ...(entry.replies && entry.replies.length > 0
+        ? { replies: entry.replies }
+        : {}),
+      ...(entry.history && entry.history.length > 0
+        ? { history: entry.history }
         : {}),
       status: entry.status,
     });
@@ -679,6 +858,14 @@ export function sortHandoverNotes(
       (a.status === "open" ? 0 : 1) - (b.status === "open" ? 0 : 1);
     if (statusDiff !== 0) {
       return statusDiff;
+    }
+
+    // Pinned open notes always appear at the top.
+    if (a.status === "open") {
+      const pinDiff = (a.pinned === true ? 0 : 1) - (b.pinned === true ? 0 : 1);
+      if (pinDiff !== 0) {
+        return pinDiff;
+      }
     }
 
     const typeDiff = NOTE_TYPE_PRIORITY[a.type] - NOTE_TYPE_PRIORITY[b.type];

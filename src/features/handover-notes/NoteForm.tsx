@@ -2,7 +2,18 @@
 
 import { useState, type FormEvent } from "react";
 import { NoteTypeIcon } from "./icons";
-import { matchesComponentInstanceId, normalizeGuid } from "./notesUtils";
+import {
+  getQuickExpiryDate,
+  matchesComponentInstanceId,
+  NOTE_TEMPLATE_PRESETS,
+  normalizeGuid,
+} from "./notesUtils";
+import { RichNoteEditor } from "./RichNoteEditor";
+import {
+  extractPlainText,
+  hasEmbeddedImage,
+  sanitizeRichNoteHtml,
+} from "./sanitizeHtml";
 import {
   MAX_NOTE_TEXT_LENGTH,
   type AudienceOption,
@@ -15,6 +26,13 @@ const NOTE_TYPE_OPTIONS: ReadonlyArray<NoteType> = [
   "Don't change",
   "Warning",
   "Info",
+];
+
+const QUICK_EXPIRY_OPTIONS: ReadonlyArray<{ label: string; days: number }> = [
+  { label: "Today", days: 0 },
+  { label: "3d", days: 3 },
+  { label: "1w", days: 7 },
+  { label: "1m", days: 30 },
 ];
 
 function getTypeButtonActiveClass(type: NoteType): string {
@@ -36,6 +54,7 @@ export interface NoteFormValues {
   componentInstanceId?: string;
   personalizationVariantId?: string;
   language?: string;
+  owner?: string;
 }
 
 interface NoteFormProps {
@@ -62,6 +81,7 @@ export function NoteForm({
   const [type, setType] = useState<NoteType>(initialValues?.type ?? "Info");
   const [text, setText] = useState(initialValues?.text ?? "");
   const [expiresOn, setExpiresOn] = useState(initialValues?.expiresOn ?? "");
+  const [owner, setOwner] = useState(initialValues?.owner ?? "");
   const [noteLanguage, setNoteLanguage] = useState(
     initialValues ? initialValues.language ?? "" : currentLanguage ?? "",
   );
@@ -90,19 +110,22 @@ export function NoteForm({
     personalizationVariantId.length > 0 &&
     !audiences.some((option) => option.id === personalizationVariantId);
 
-  const trimmedText = text.trim();
+  const plainText = extractPlainText(text);
+  const hasContent = plainText.length > 0 || hasEmbeddedImage(text);
+  const plainLength = plainText.length;
+  const remaining = MAX_NOTE_TEXT_LENGTH - plainLength;
   const isSaveDisabled =
-    isSubmitting || trimmedText.length === 0 || text.length > MAX_NOTE_TEXT_LENGTH;
+    isSubmitting || !hasContent || plainLength > MAX_NOTE_TEXT_LENGTH;
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
 
-    if (trimmedText.length === 0) {
-      setValidationError("Please enter a note before saving.");
+    if (!hasContent) {
+      setValidationError("Please enter a note or insert an image before saving.");
       return;
     }
 
-    if (trimmedText.length > MAX_NOTE_TEXT_LENGTH) {
+    if (plainLength > MAX_NOTE_TEXT_LENGTH) {
       setValidationError(
         `Notes must be ${MAX_NOTE_TEXT_LENGTH} characters or fewer.`,
       );
@@ -110,14 +133,16 @@ export function NoteForm({
     }
 
     setValidationError(null);
+    const sanitizedHtml = sanitizeRichNoteHtml(text);
     const normalizedComponentId =
       componentInstanceId.trim().length > 0
         ? normalizeGuid(componentInstanceId)
         : undefined;
+    const trimmedOwner = owner.trim();
 
     await onSubmit({
       type,
-      text: trimmedText,
+      text: sanitizedHtml,
       ...(expiresOn.trim().length > 0 ? { expiresOn: expiresOn.trim() } : {}),
       ...(normalizedComponentId
         ? { componentInstanceId: normalizedComponentId }
@@ -128,19 +153,20 @@ export function NoteForm({
       ...(noteLanguage.trim().length > 0
         ? { language: noteLanguage.trim() }
         : {}),
+      ...(trimmedOwner.length > 0 ? { owner: trimmedOwner } : {}),
     });
 
     if (!initialValues) {
       setType("Info");
       setText("");
       setExpiresOn("");
+      setOwner("");
       setComponentInstanceId("");
       setPersonalizationVariantId("");
       setNoteLanguage(currentLanguage ?? "");
     }
   };
 
-  const remaining = MAX_NOTE_TEXT_LENGTH - text.length;
   const fieldIdPrefix = initialValues ? "edit-note" : "new-note";
 
   return (
@@ -173,6 +199,28 @@ export function NoteForm({
         })}
       </div>
 
+      {!initialValues ? (
+        <div className={styles.presetRow} aria-label="Quick templates">
+          {NOTE_TEMPLATE_PRESETS.map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              className={styles.presetChip}
+              onClick={() => {
+                setType(preset.type);
+                setText(preset.text);
+                if (validationError) {
+                  setValidationError(null);
+                }
+              }}
+              disabled={isSubmitting}
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
+      ) : null}
+
       <div className={styles.fieldRow}>
         <div className={styles.labelRow}>
           <label className={styles.label} htmlFor={`${fieldIdPrefix}-text`}>
@@ -181,23 +229,20 @@ export function NoteForm({
           <span
             className={`${styles.charCount} ${remaining < 0 ? styles.charCountError : remaining <= 50 ? styles.charCountWarn : ""}`}
           >
-            {text.length}/{MAX_NOTE_TEXT_LENGTH}
+            {plainLength}/{MAX_NOTE_TEXT_LENGTH}
           </span>
         </div>
-        <textarea
+        <RichNoteEditor
           id={`${fieldIdPrefix}-text`}
-          className={styles.textarea}
-          rows={3}
-          maxLength={MAX_NOTE_TEXT_LENGTH}
-          placeholder="Leave context for the next editor..."
           value={text}
-          onChange={(e) => {
-            setText(e.target.value);
+          placeholder="Write a note, paste or insert an image..."
+          disabled={isSubmitting}
+          onChange={(html) => {
+            setText(html);
             if (validationError) {
               setValidationError(null);
             }
           }}
-          disabled={isSubmitting}
         />
       </div>
 
@@ -224,6 +269,22 @@ export function NoteForm({
             </option>
           ))}
         </select>
+      </div>
+
+      <div className={styles.fieldRow}>
+        <label className={styles.label} htmlFor={`${fieldIdPrefix}-owner`}>
+          Assign / @mention (optional)
+        </label>
+        <input
+          id={`${fieldIdPrefix}-owner`}
+          className={styles.input}
+          type="text"
+          maxLength={80}
+          placeholder="e.g. @seo, @legal, jane@company.com"
+          value={owner}
+          onChange={(e) => setOwner(e.target.value)}
+          disabled={isSubmitting}
+        />
       </div>
 
       {audiences.length > 0 || selectedAudienceIsMissing ? (
@@ -274,9 +335,27 @@ export function NoteForm({
       ) : null}
 
       <div className={styles.fieldRow}>
-        <label className={styles.label} htmlFor={`${fieldIdPrefix}-expires`}>
-          Expires on (optional)
-        </label>
+        <div className={styles.labelRow}>
+          <label className={styles.label} htmlFor={`${fieldIdPrefix}-expires`}>
+            Expires on (optional)
+          </label>
+          <div className={styles.quickExpiryRow}>
+            {QUICK_EXPIRY_OPTIONS.map((opt) => {
+              const targetDate = getQuickExpiryDate(opt.days);
+              return (
+                <button
+                  key={opt.label}
+                  type="button"
+                  className={`${styles.presetChip} ${expiresOn === targetDate ? styles.presetChipActive : ""}`}
+                  onClick={() => setExpiresOn(targetDate)}
+                  disabled={isSubmitting}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
         <input
           id={`${fieldIdPrefix}-expires`}
           className={styles.input}

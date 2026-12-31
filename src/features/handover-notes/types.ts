@@ -1,5 +1,6 @@
 export const HANDOVER_NOTES_FIELD_NAME = "Handover Notes";
 export const MAX_NOTE_TEXT_LENGTH = 500;
+export const MAX_REPLY_TEXT_LENGTH = 300;
 export const STORAGE_ROOT_PATH = "/sitecore/system/Modules/BeforeYouEdit";
 export const STORAGE_PAGES_PATH = `${STORAGE_ROOT_PATH}/Pages`;
 export const STORAGE_TEMPLATE_NAME = "Handover Notes Store";
@@ -7,6 +8,37 @@ export const STORAGE_TEMPLATE_PATH = `${STORAGE_ROOT_PATH}/${STORAGE_TEMPLATE_NA
 
 export type NoteType = "Info" | "Warning" | "Don't change";
 export type NoteStatus = "open" | "resolved";
+
+export type NoteHistoryAction =
+  | "created"
+  | "edited"
+  | "resolved"
+  | "reopened"
+  | "pinned"
+  | "unpinned"
+  | "replied"
+  | "snoozed";
+
+export interface NoteReply {
+  id: string;
+  text: string;
+  author: string;
+  createdAt: string;
+}
+
+export interface NoteHistoryEntry {
+  action: NoteHistoryAction;
+  author: string;
+  at: string;
+  detail?: string;
+}
+
+export interface NoteTemplatePreset {
+  id: string;
+  label: string;
+  type: NoteType;
+  text: string;
+}
 
 export interface HandoverNote {
   id: string;
@@ -20,6 +52,11 @@ export interface HandoverNote {
   componentInstanceId?: string;
   personalizationVariantId?: string;
   language?: string;
+  owner?: string;
+  pinned?: boolean;
+  imageUrl?: string;
+  replies?: NoteReply[];
+  history?: NoteHistoryEntry[];
 }
 
 export interface AudienceOption {

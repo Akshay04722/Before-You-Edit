@@ -7,9 +7,12 @@ import {
   filterVisibleNotes,
   findComponentLabel,
   formatPlaceholderName,
+  getQuickExpiryDate,
   groupComponentsByPlaceholder,
   isNoteExpired,
+  isSafeHttpUrl,
   matchesComponentInstanceId,
+  matchesSearchQuery,
   normalizeGuid,
   parseHandoverNotes,
   sortHandoverNotes,
@@ -407,5 +410,79 @@ describe("component instance ID matching and labels", () => {
       { ...makeNote({ id: "lang-bad" }), language: 42 },
     ]);
     expect(parseHandoverNotes(invalid).status).toBe("invalid");
+  });
+
+  it("sorts pinned open notes above unpinned notes of higher type", () => {
+    const notes: HandoverNote[] = [
+      makeNote({ id: "danger-unpinned", type: "Don't change", status: "open" }),
+      makeNote({ id: "info-pinned", type: "Info", status: "open", pinned: true }),
+      makeNote({ id: "resolved-pinned", type: "Don't change", status: "resolved", pinned: true }),
+    ];
+
+    expect(sortHandoverNotes(notes).map((n) => n.id)).toEqual([
+      "info-pinned",
+      "danger-unpinned",
+      "resolved-pinned",
+    ]);
+  });
+
+  it("validates safe URLs, quick expiry dates, and search queries including replies", () => {
+    expect(isSafeHttpUrl("https://example.com/img.png")).toBe(true);
+    expect(isSafeHttpUrl("javascript:alert(1)")).toBe(false);
+
+    const ref = new Date(2026, 11, 29);
+    expect(getQuickExpiryDate(0, ref)).toBe("2026-12-29");
+    expect(getQuickExpiryDate(7, ref)).toBe("2027-01-05");
+
+    const note = makeNote({
+      id: "search-1",
+      text: "Do not modify hero",
+      owner: "@legal",
+      replies: [
+        {
+          id: "r1",
+          text: "Waiting for Sarah",
+          author: "Bob",
+          createdAt: "2026-12-29T10:00:00.000Z",
+        },
+      ],
+    });
+    expect(matchesSearchQuery(note, "legal")).toBe(true);
+    expect(matchesSearchQuery(note, "sarah")).toBe(true);
+    expect(matchesSearchQuery(note, "footer")).toBe(false);
+  });
+
+  it("parses replies, history, owner, pinned, and strips unsafe image URLs", () => {
+    const note = makeNote({
+      id: "rich-1",
+      owner: "@seo",
+      pinned: true,
+      imageUrl: "javascript:alert(1)",
+      replies: [
+        {
+          id: "r1",
+          text: "Checked!",
+          author: "Alice",
+          createdAt: "2026-12-29T10:00:00.000Z",
+        },
+      ],
+      history: [
+        {
+          action: "created",
+          author: "Alice",
+          at: "2026-12-29T09:00:00.000Z",
+        },
+      ],
+    });
+
+    const parsed = parseHandoverNotes(JSON.stringify([note]));
+    expect(parsed.status).toBe("ok");
+    if (parsed.status === "ok") {
+      expect(parsed.notes[0].owner).toBe("@seo");
+      expect(parsed.notes[0].pinned).toBe(true);
+      expect(parsed.notes[0].imageUrl).toBeUndefined();
+      expect(parsed.notes[0].replies).toHaveLength(1);
+      expect(parsed.notes[0].history).toHaveLength(1);
+    }
   });
 });
